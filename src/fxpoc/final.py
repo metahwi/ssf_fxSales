@@ -39,6 +39,31 @@ def rank_table(row: dict) -> str:
     return ""
 
 
+def _eok(v: float) -> str:
+    jo, eok = divmod(round(v / 1e8), 10000)
+    return (f"{jo}조 " if jo else "") + (f"{eok:,}억" if eok or not jo else "").strip()
+
+
+def size_thresholds(universe: list[dict]) -> tuple[float, float]:
+    """적격 모집단 매출 기준의 (중간 대역 하한, 대형 하한). 선정 때와 같은 백분위 정의를 쓴다."""
+    revs = sorted(float(u["revenue"]) for u in universe if u["eligible"] == "Y" and u.get("revenue"))
+    n = len(revs)
+    mid = next(v for i, v in enumerate(revs) if (i + 0.5) / n >= 0.20)
+    large = next(v for i, v in enumerate(revs) if (i + 0.5) / n >= 0.90)
+    return mid, large
+
+
+def size_label(revenue: float | None, mid: float, large: float) -> str:
+    """규모를 매출 금액으로 적는다. 제3자가 기준을 바로 알 수 있게 한다."""
+    if revenue is None:
+        return "매출 자료 없음"
+    if revenue >= large:
+        return f"대형(매출 {_eok(large)} 이상)"
+    if revenue >= mid:
+        return f"중간(매출 {_eok(mid)} 이상 ~ {_eok(large)} 미만)"
+    return f"소형(매출 {_eok(mid)} 미만)"
+
+
 def primary_row(rows: list[dict]) -> dict:
     """기업 대표 행: 당기손익 영향 중 USD 우선, 다음 전통화합산, 다음 불리한 영향금액이 큰 통화."""
     pl = [r for r in rows if r.get("영향대상") == "당기손익"] or rows
@@ -174,6 +199,7 @@ def build(out_path) -> dict:
         if row["비교가능"] == "Y":
             by_table[row["비교조건"]].append(row)
 
+    mid_cut, large_cut = size_thresholds(universe)
     sheet1, sheet2, sheet4 = [], [], []
     for s in status:
         sel = selected[s["stock_code"]]
@@ -187,11 +213,10 @@ def build(out_path) -> dict:
         sheet1.append({
             "회사명": s["corp_name"], "종목코드": s["stock_code"], "시장": s["market"],
             "업종(KIND)": s["industry"], "주요제품(KIND)": sel.get("main_product", ""), "업종그룹": group,
-            "규모대역": {"large": "대형(매출 상위 10%)", "mid": "중간"}.get(s.get("size_band", ""), ""),
+            "규모": size_label(float(sel["revenue"]) if sel.get("revenue") else None, mid_cut, large_cut),
             "FY2025매출(원)": float(sel["revenue"]) if sel.get("revenue") else None, "매출기준범위": {"CFS": "연결", "OFS": "별도"}.get(sel.get("revenue_scope"), ""),
-            "선정차수": {"0": "1차(100개)", "": "1차(100개)"}.get(str(sel.get("selection_round", "0")), f"추가 {sel.get('selection_round')}"),
-            "선정근거": (f"{sel['selection_basis']}(층: {group}/{s['market']}/{s['size_band']})" if s.get("size_band")
-                       else sel["selection_basis"] + (f" [모집단 기준 밖: {sel['eligibility_note']}]" if sel.get("eligibility_note") else "")),
+            "비고(선정)": (sel["selection_basis"] + (f" [모집단 기준 밖: {sel['eligibility_note']}]" if sel.get("eligibility_note") else "")
+                       if sel.get("selection_round") == "직접지정" else ""),
             "외화거래 관련성": clue,
             "검증표본(15)": s.get("pilot", ""), "사업보고서": s.get("filing_status", ""),
             "제출일": s.get("rcept_dt", ""), "정정공시": s.get("has_amendment", ""), "첨부정정": s.get("attachment_amended", ""),
@@ -229,6 +254,8 @@ def build(out_path) -> dict:
                 why.append("근소이익(세전이익률 1% 미만 또는 비율 100% 초과)")
             elif not p.get("비교조건"):
                 why.append(f"비교조건 밖({p.get('비교군제외사유') or '조건 불일치'})")
+        if p.get("상태") != "민감도공시" and "민감도" in (p.get("추출메모") or "") and "환" in (p.get("추출메모") or ""):
+            why.append("추출 메모에 옮기지 못한 민감도 수치 언급: 원문 확인 필요")
         if s.get("packet_status") not in ("구간확보",):
             why.append(f"구간탐색: {s.get('packet_status')}")
         if "매핑확인필요" in (s.get("revenue_mapping"), s.get("operating_income_mapping"), s.get("pretax_income_mapping")):
@@ -247,6 +274,9 @@ def build(out_path) -> dict:
                 "세전이익대비(%)": p.get("세전이익대비(%)"), "비고": p.get("비고", ""), "추출메모": p.get("추출메모", ""),
                 "원문링크": s.get("viewer_url", ""),
             })
+    if not any(r.get("비고(선정)") for r in sheet1):
+        for r in sheet1:
+            r.pop("비고(선정)", None)  # 직접 지정한 회사가 없으면 빈 열을 만들지 않는다
     sheet2.sort(key=lambda r: r["회사명"])  # 순위를 정하지 않으므로 회사명순. 필요한 열로 직접 정렬해 본다
 
     reasons = collections.Counter(c for u in universe for c in u["exclusion_reasons"].split(";") if c)
@@ -255,7 +285,7 @@ def build(out_path) -> dict:
         {"항목": "검증 상태", "내용": "모든 수치는 자동 검증(원문 인용 대조, 형식 검사)만 통과한 상태이며 사람의 원문 대조는 아직 하지 않았다. 통화가 열로 나뉜 표의 열 대응, 표가 대상으로 하는 금융상품 범위는 자동 검증이 확인하지 못한다."},
         {"항목": "기준", "내용": "FY2025 사업보고서(12월 결산), 2025-12-31 기준. 분석 기준일 2026-12-07 현재의 정정공시 반영. 2025년 말 노출은 현재의 실제 노출이 아니다."},
         {"항목": "모집단", "내용": f"KRX KIND 상장법인목록(2026-12-07) {len(universe)}개 중 적격 {sum(1 for u in universe if u['eligible'] == 'Y')}개. 제외 사유(중복 집계): " + ", ".join(f"{k} {v}" for k, v in reasons.most_common())},
-        {"항목": "선정", "내용": "업종그룹(제조 70, 도소매·운수 15, 기타 비금융 15) x 시장 층화, 대형(매출 상위 10%) 15개 이내, 나머지는 매출 하위 20%를 제외한 중간 대역에서 고정 시드 무작위추출. 민감도 표 유무는 선정에 쓰지 않았고, 뽑은 뒤 교체하지 않았다."},
+        {"항목": "선정", "내용": f"모집단을 업종그룹(제조, 도소매·운수, 기타 비금융)과 시장(KOSPI, KOSDAQ)으로 나누고 그 안에서 무작위로 뽑았다. 매출 {_eok(mid_cut)} 미만(모집단 하위 20%)은 뽑지 않았고, 매출 {_eok(large_cut)} 이상(상위 10%)은 일부만 포함했다. 처음 100개는 제조 70 / 도소매·운수 15 / 기타 15, 이후 추가분은 제조 90 / 도소매·운수 10, 코스닥 80% 비중이다. 민감도 표 유무는 선정에 쓰지 않았고, 뽑은 뒤 교체하지 않았다. 매출은 FY2025 기준이다."},
         {"항목": "불리한영향금액", "내용": "MAX(0, -상승 시 영향, -하락 시 영향). 통화별·시나리오별로 따로 계산하며 통화 간 합산·시나리오 상계는 하지 않는다. 한 방향(이익)만 공시된 경우는 0이 아니라 빈칸이다."},
         {"항목": "세전이익대비(%)", "내용": "불리한 영향금액 ÷ 같은 기간·같은 범위의 세전이익 × 100. 세전 민감도이고 세전이익이 양수일 때만 계산한다. 기말 공시상 시나리오 금액을 보고기간 이익 규모와 비교한 선별지표이며, 손실 확률·예측치나 매출·영업이익 전체의 실제 민감도가 아니다."},
         {"항목": "영업이익대비_규모비교(%)", "내용": "규모 비교용 보조지표. 영업이익 자체의 환율 민감도가 아니다."},
