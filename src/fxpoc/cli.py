@@ -85,25 +85,37 @@ def cmd_universe(args) -> int:
     return 0
 
 
-def cmd_select_add(n: int) -> int:
-    """기존 선정분은 그대로 두고, 남은 모집단에서 같은 층화 규칙으로 n개를 더 뽑아 덧붙인다."""
+def cmd_select_add(n: int, allocation: str | None = None, kosdaq_share: float | None = None) -> int:
+    """기존 선정분은 그대로 두고, 남은 모집단에서 같은 층화 규칙으로 n개를 더 뽑아 덧붙인다.
+
+    allocation: '제조,도소매운수,기타' 비중(예: '90,10,0'). 없으면 설정 파일의 비중.
+    kosdaq_share: 코스닥 비중(0~1). 없으면 모집단 비례.
+    """
     cfg = load_cfg()
     existing = paths.read_csv(SELECTED_CSV)
     have = {r["stock_code"] for r in existing}
-    rounds = [int(r["selection_round"]) for r in existing if (r.get("selection_round") or "0").isdigit()]
+    rounds = [int(r.get("selection_round") or 0) for r in existing if (r.get("selection_round") or "0").isdigit()]
     rnd = max(rounds, default=0) + 1
     pool = [r for r in paths.read_csv(UNIVERSE_CSV) if r["eligible"] == "Y" and r["stock_code"] not in have]
     add_cfg = copy.deepcopy(cfg)
     add_cfg["total"] = n
-    add_cfg["allocation"] = sampling.largest_remainder(n, {g: float(cfg["allocation"][g]) for g in sampling.GROUPS})
+    weights = [float(x) for x in allocation.split(",")] if allocation else [float(cfg["allocation"][g]) for g in sampling.GROUPS]
+    if len(weights) != len(sampling.GROUPS):
+        raise ValueError("--allocation 은 '제조,도소매운수,기타' 세 값이어야 합니다.")
+    add_cfg["allocation"] = sampling.largest_remainder(n, dict(zip(sampling.GROUPS, weights)))
+    if kosdaq_share is not None:
+        add_cfg["market_share"] = {"KOSPI": 1.0 - kosdaq_share, "KOSDAQ": kosdaq_share}
     add_cfg["size"]["large_max_total"] = round(n * cfg["size"]["large_max_total"] / cfg["total"])
     add_cfg["seed"] = f"{cfg['seed']}-add{rnd}"
     added, log = sampling.select(pool, add_cfg)
     for r in added:
         r["selection_round"] = str(rnd)
+    for s in log["strata"]:
+        print(f"  {s['group']} / {s['market']}: 배정 {s['allocated']}, 대형 {s['picked_large']}, 중간 {s['picked_mid']}, 미충원 {s['unfilled']}")
     for r in existing:
         r.setdefault("selection_round", "0")
     paths.write_csv(SELECTED_CSV, existing + added)
+    log.update({"allocation": add_cfg["allocation"], "market_share": add_cfg.get("market_share", "모집단 비례")})
     log.update({"round": rnd, "run_at": dt.datetime.now().isoformat(timespec="seconds"),
                 "config_sha256": paths.sha256_file(paths.CONFIG / "selection.toml"),
                 "universe_sha256": paths.sha256_file(UNIVERSE_CSV), "note": "규모 대역은 남은 모집단 기준으로 다시 계산됨"})
@@ -114,7 +126,7 @@ def cmd_select_add(n: int) -> int:
 
 def cmd_select(args) -> int:
     if args.add:
-        return cmd_select_add(args.add)
+        return cmd_select_add(args.add, args.allocation, args.kosdaq_share)
     if SELECTED_CSV.exists() and not args.force:
         print("이미 선정 파일이 있습니다. 더 뽑으려면 --add N, 처음부터 다시 뽑으려면 --force 를 쓰세요.")
         return 1
@@ -144,13 +156,13 @@ def cmd_collect(args) -> int:
     # 검증 표본은 최초 추출분에서만 정한다(나중에 회사를 늘려도 표본이 바뀌지 않게)
     first_round = [r for r in selected if r.get("selection_round") in ("", "0", None)]
     pilot_codes = {r["stock_code"] for r in filings.pick_pilot(first_round, PILOT_N, cfg["seed"])}
-    targets = [r for r in selected if r["stock_code"] in pilot_codes] if args.pilot else selected
+    to_collect = [r for r in selected if r["stock_code"] in pilot_codes] if args.pilot else selected
     client = DartClient()
     year, out = cfg["business_year"], []
     for r in selected:
         row = {k: r.get(k, "") for k in ("stock_code", "corp_code", "corp_name", "market", "industry", "industry_group", "size_band", "stratum")}
         row["pilot"] = "Y" if r["stock_code"] in pilot_codes else ""
-        if r in targets:
+        if r in to_collect:
             row.update(filings.find_annual_report(client, r["corp_code"], year, args.as_of))
             row.update(filings.fetch_financials(client, r["corp_code"], year))
             if row.get("rcept_no"):
@@ -265,6 +277,8 @@ def main(argv: list[str] | None = None) -> int:
     p_uni.set_defaults(func=cmd_universe)
     p_sel = sub.add_parser("select")
     p_sel.add_argument("--add", type=int, default=0, help="기존 선정분을 유지하고 N개를 더 뽑는다")
+    p_sel.add_argument("--allocation", default=None, help="--add 와 함께: 업종그룹 비중 '제조,도소매운수,기타' (예: 90,10,0)")
+    p_sel.add_argument("--kosdaq-share", type=float, default=None, help="--add 와 함께: 코스닥 비중 0~1 (예: 0.8)")
     p_sel.add_argument("--force", action="store_true", help="기존 선정 파일을 덮어쓰고 처음부터 다시 뽑는다")
     p_sel.set_defaults(func=cmd_select)
     p_col = sub.add_parser("collect")

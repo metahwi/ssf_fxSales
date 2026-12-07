@@ -68,7 +68,9 @@ def select(pool: list[dict], cfg: dict) -> tuple[list[dict], dict]:
             m: sum(1 for r in pool if r["industry_group"] == g and r["market"] == m and r["size_band"] != "small")
             for m in MARKETS
         }
-        for m, n in largest_remainder(alloc_cfg[g], counts).items():
+        # market_share 가 있으면 모집단 비례 대신 지정한 시장 비중을 쓴다(추가 추출용)
+        weights = cfg.get("market_share") or counts
+        for m, n in largest_remainder(alloc_cfg[g], {m: float(weights[m]) for m in MARKETS}).items():
             strata_n[(g, m)] = n
 
     # 2) 대형 몫: 전체 large_max_total 을 층 배정 수 비례로 나누되 층의 대형 수를 넘지 않는다

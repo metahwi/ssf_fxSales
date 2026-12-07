@@ -162,6 +162,9 @@ def build(out_path) -> dict:
             ok = row["비교조건"] and row.get("이익상태") == "흑자" and not thin and (
                 row.get("세전이익대비(%)") is not None or row.get("세전이익대비_세금기준미확인(%)") is not None)
             row["비교가능"] = "Y" if ok else "N"
+        for row in summ:
+            row.pop("접수번호", None)
+            row.pop("종목코드", None)
         per_company[s["stock_code"]] = summ
         summary_all += summ
         detail_all += det
@@ -182,14 +185,15 @@ def build(out_path) -> dict:
                 else "사업상 관련성 확인 필요")
         extract_state = "자동검증 통과" if p.get("상태") and not str(p["상태"]).startswith(("탐색", "추출없음", "구간", "주석단서")) else "추출 없음"
         sheet1.append({
-            "회사명": s["corp_name"], "종목코드": s["stock_code"], "DART고유번호": s["corp_code"], "시장": s["market"],
+            "회사명": s["corp_name"], "종목코드": s["stock_code"], "시장": s["market"],
             "업종(KIND)": s["industry"], "주요제품(KIND)": sel.get("main_product", ""), "업종그룹": group,
             "규모대역": {"large": "대형(매출 상위 10%)", "mid": "중간"}.get(s.get("size_band", ""), ""),
             "FY2025매출(원)": float(sel["revenue"]) if sel.get("revenue") else None, "매출기준범위": {"CFS": "연결", "OFS": "별도"}.get(sel.get("revenue_scope"), ""),
+            "선정차수": {"0": "1차(100개)", "": "1차(100개)"}.get(str(sel.get("selection_round", "0")), f"추가 {sel.get('selection_round')}"),
             "선정근거": (f"{sel['selection_basis']}(층: {group}/{s['market']}/{s['size_band']})" if s.get("size_band")
                        else sel["selection_basis"] + (f" [모집단 기준 밖: {sel['eligibility_note']}]" if sel.get("eligibility_note") else "")),
             "외화거래 관련성": clue,
-            "검증표본(15)": s.get("pilot", ""), "사업보고서": s.get("filing_status", ""), "접수번호": s.get("rcept_no", ""),
+            "검증표본(15)": s.get("pilot", ""), "사업보고서": s.get("filing_status", ""),
             "제출일": s.get("rcept_dt", ""), "정정공시": s.get("has_amendment", ""), "첨부정정": s.get("attachment_amended", ""),
             "재무제표기준일": s.get("period_end", ""), "손익기간": s.get("pnl_period", ""), "재무범위": s.get("fin_scope", ""),
             "접수번호 버전일치": s.get("versions_match", ""),
@@ -237,7 +241,7 @@ def build(out_path) -> dict:
             why.append("영향금액이 매출의 30%를 넘음: 단위·표 해석 확인 필요(" + ", ".join(sorted({r["통화"] for r in suspicious})) + ")")
         if why:
             sheet4.append({
-                "회사명": s["corp_name"], "종목코드": s["stock_code"], "검토 사유": " / ".join(why),
+                "회사명": s["corp_name"], "검토 사유": " / ".join(why),
                 "통화": p.get("통화", ""), "충격률(%)": p.get("충격률(%)"), "세금기준": p.get("세금기준", ""),
                 "불리한영향금액(원)": p.get("불리한영향금액(원)"), "세전이익(원)": p.get("세전이익(원)"),
                 "세전이익대비(%)": p.get("세전이익대비(%)"), "비고": p.get("비고", ""), "추출메모": p.get("추출메모", ""),
